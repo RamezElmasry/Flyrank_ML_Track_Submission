@@ -155,10 +155,26 @@ def build_frame(feature_month: str = "2026-03",
         SELECT 1 FROM {FEAT} GROUP BY report_date, client_hash_id, content_hash_id
         HAVING COUNT(*) > 1 LIMIT 1
     """).df()
+    identity = con.sql(f"""
+        SELECT COUNT(*) AS day_rows,
+               COUNT(*) FILTER (
+                   WHERE ABS(gsc_sum_position - gsc_avg_position * gsc_impressions)
+                         <= 0.01 * GREATEST(gsc_sum_position, 1)) AS sum_equals_avg_times_impr
+        FROM {FEAT}
+        WHERE gsc_impressions > 0 AND gsc_avg_position >= 1
+    """).df()
+
     if verbose:
         print(f"feature partition month={feature_month}")
         print(probe.to_string(index=False))
         print(f"grain probe (expect 0 duplicate groups): {len(dupes)}")
+        held = int(identity["sum_equals_avg_times_impr"][0])
+        total = int(identity["day_rows"][0])
+        print(f"identity gsc_sum_position == gsc_avg_position * gsc_impressions: "
+              f"{held:,} of {total:,} day-rows ({held / max(total, 1):.1%})")
+        if held < total:
+            print("  -> the two columns are not the same quantity, which is why "
+                  "avg_position_feat is built by weighting gsc_avg_position.")
     assert len(dupes) == 0, "grain is not one row per date x client x content"
 
     # --- B: which clients may enter the window ---------------------------------------
@@ -191,9 +207,14 @@ def build_frame(feature_month: str = "2026-03",
                SUM(gsc_clicks)                                            AS clicks_feat,
                100.0 * SUM(gsc_clicks) / NULLIF(SUM(gsc_impressions), 0)  AS ctr_feat,
                -- CORRECTION A: only days whose recorded position is a reachable rank.
-               -- 0 means "no data"; 0 < p < 1 means the daily average was itself computed
-               -- over partial position coverage and is already deflated. Both are excluded.
-               SUM(gsc_sum_position) FILTER (WHERE gsc_avg_position >= 1)
+               -- 0 means "no data"; 0 < p < 1 means the daily value is already deflated.
+               -- The weighted mean is built from gsc_avg_position, NOT from
+               -- gsc_sum_position / gsc_impressions. Those two do not satisfy the identity
+               -- sum = avg * impressions in this release, so dividing the summed column by
+               -- impressions can land below 1 even after every kept day is >= 1. Weighting
+               -- the daily averages makes the page average a true mean of values >= 1, so
+               -- it cannot come out below 1. The identity is measured below.
+               SUM(gsc_avg_position * gsc_impressions) FILTER (WHERE gsc_avg_position >= 1)
                  / NULLIF(SUM(gsc_impressions) FILTER (WHERE gsc_avg_position >= 1), 0)
                                                                           AS avg_position_feat,
                COUNT(*) FILTER (WHERE gsc_impressions > 0)                AS days_with_impressions_feat,
@@ -254,13 +275,18 @@ def build_frame(feature_month: str = "2026-03",
             print(f"  dropped by min_days_visible={min_days_visible}: {n_days_dropped:,} pages")
         unusable = int(df["avg_position_feat"].isna().sum())
         print(f"  pages with no usable position data (tier 'no_data'): {unusable:,}")
-        print(f"  pages with avg_position < 1 (should now be 0): "
+        print(f"  pages with avg_position < 1 (must be 0 by construction): "
               f"{int((df['avg_position_feat'] < 1).sum()):,}")
         print(f"\ncached to {cache_path}")
+
+    # An invariant, not a hope: the page average is a mean of daily values that are all
+    # >= 1, so it cannot be smaller than 1. If this fires, the aggregation is wrong.
+    assert int((df["avg_position_feat"] < 1).sum()) == 0, (
+        "avg_position_feat below 1 after correction A - a weighted mean cannot fall below "
+        "the smallest value that went into it. Check the aggregation.")
 
     return df
 
 
 if __name__ == "__main__":
     build_frame()
-
